@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firma Vanta V2 (Aster)</title>
+<style>
+  :root { --bg:#0e1116; --card:#171b22; --txt:#e8ecf1; --mut:#8b95a3; --acc:#2dd4a7; --err:#ff6b6b; --brd:#2a303a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:16px/1.5 system-ui,-apple-system,sans-serif; padding:16px; }
+  main { max-width:560px; margin:0 auto; }
+  h1 { font-size:22px; margin:8px 0 4px; }
+  p { color:var(--mut); margin:6px 0 14px; }
+  .card { background:var(--card); border:1px solid var(--brd); border-radius:12px; padding:14px; margin:12px 0; }
+  pre { background:#0b0d11; padding:10px; border-radius:8px; white-space:pre-wrap; word-break:break-all; font-size:13px; margin:0; }
+  button { width:100%; padding:14px; font-size:16px; font-weight:600; border:0; border-radius:10px; background:var(--acc); color:#06231b; margin-top:12px; }
+  button:disabled { opacity:.4; }
+  .log div { font-size:14px; margin:4px 0; word-break:break-all; }
+  .ok { color:var(--acc); } .err { color:var(--err); }
+  #sig { margin-top:10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Autorizar agente en Vanta V2 (Aster)</h1>
+  <p>Tu wallet va a firmar este mensaje (no es una transacción, no cuesta gas) y la página lo envía a Aster al instante (la firma vence en segundos). Autoriza un agente que puede operar perps en tu cuenta de Aster con Vanta como builder; no puede retirar ni transferir.</p>
+  <div class="card"><pre id="msg">(sin mensaje)</pre></div>
+  <div class="card">
+    <button id="btn" disabled>Firmar con mi wallet</button>
+    <div class="log" id="log"></div>
+    <div id="res" hidden>
+      <p>Resultado:</p>
+      <pre id="sig"></pre>
+      <button id="copiar">Copiar</button>
+    </div>
+  </div>
+</main>
+<script>
+const $log = document.getElementById("log");
+function log(t, cls) { const d = document.createElement("div"); d.textContent = t; if (cls) d.className = cls; $log.appendChild(d); }
+
+// Trust Wallet firma pero no devuelve la firma a la pagina (28-oct): eth_requestAccounts si vuelve, las
+// firmas no. Todo lo que llega del proveedor queda en pantalla, una firma vista en una respuesta cruda
+// se toma aunque el canal normal no la entregue, y los intentos rotan entre proveedores y vias.
+window.addEventListener("error", e => log("Error de la página: " + e.message, "err"));
+window.addEventListener("unhandledrejection", e => log("Error sin capturar: " + ((e.reason && e.reason.message) || e.reason), "err"));
+log("Página Aster, 18-dic.");
+let avisar = null;
+function revisar(origen, datos) {
+  let s; try { s = typeof datos === "string" ? datos : JSON.stringify(datos); } catch { return; }
+  if (!s || s.length < 3) return;
+  log(`← ${origen}: ${s.slice(0, 300)}`);
+  const m = s.match(/0x[0-9a-fA-F]{130}(?![0-9a-fA-F])/);
+  if (m && avisar) avisar(m[0]);
+}
+window.addEventListener("message", e => revisar("mensaje", e.data));
+function espiar(p, nombre) {
+  if (p.__espiado) return; p.__espiado = true;
+  const marcas = ["isTrust", "isTrustWallet", "isMetaMask", "isCoinbaseWallet", "isOkxWallet"].filter(k => p[k]);
+  log(`Proveedor ${nombre}: ${marcas.join(", ") || "sin marcas"}`);
+  for (const k of ["sendResponse", "sendError", "_handleResponse", "emit"]) {
+    const f = p[k]; if (typeof f !== "function") continue;
+    p[k] = function (...a) { revisar(nombre + "." + k, a); return f.apply(this, a); };
+  }
+}
+function vias(eth) {
+  const lista = [], vistos = new Set();
+  // Primero la via que funciono el 28-oct en Trust Wallet: window.trustwallet con sendAsync.
+  for (const [p, nombre] of [[window.trustwallet, "trustwallet"], [window.trustwallet && window.trustwallet.ethereum, "trustwallet.ethereum"], [eth, "ethereum"]]) {
+    if (!p || vistos.has(p) || typeof p.request !== "function") continue;
+    vistos.add(p); espiar(p, nombre);
+    if (typeof (p.sendAsync || p.send) === "function") lista.push({ p, nombre, antigua: true });
+    lista.push({ p, nombre, antigua: false });
+  }
+  return lista;
+}
+let intento = 0;
+async function firmar(eth, method, params) {
+  const lista = vias(eth), v = lista[intento % lista.length];
+  intento++;
+  log(`Pidiendo la firma (intento ${intento}: ${v.nombre}${v.antigua ? ", sendAsync" : ", request"})…`);
+  const pedir = v.antigua
+    ? new Promise((ok, mal) => (v.p.sendAsync || v.p.send).call(v.p, { jsonrpc: "2.0", id: Date.now(), method, params },
+        (err, res) => { revisar("callback", res || err); err ? mal(err) : res && res.error ? mal(res.error) : ok(res && res.result); }))
+    : v.p.request({ method, params });
+  const capturada = new Promise(ok => { avisar = ok; });
+  let reloj;
+  const tope = new Promise((_, mal) => { reloj = setTimeout(() => mal(new Error(
+    `la wallet no devolvió la firma en 45 s. Toca el botón de nuevo: el siguiente intento usa otra vía (${lista.length} en total).`)), 45000); });
+  try {
+    const r = await Promise.race([pedir, capturada, tope]);
+    log("La wallet respondió.", "ok");
+    return typeof r === "string" ? r : r && typeof r.result === "string" ? r.result : JSON.stringify(r);
+  } finally { clearTimeout(reloj); avisar = null; }
+}
+
+// El link trae solo datos publicos: {u: cuenta, a: direccion del agente, d: dias}. Lo demas esta fijo aqui:
+// sin retiros, sin spot, builder oficial de Vanta. La firma se arma al tocar el boton con la hora de Aster
+// y la pagina la envia directo (Aster rechaza un nonce de mas de unos segundos).
+const API = "https://fapi.asterdex.com", CADENA = 42161;
+const BUILDER = "0x42997d96976bad01c160da34e87b34bb4eec6389";
+let cuenta = null, agenteDir = null, dias = 30;
+try {
+  const t = new URLSearchParams(location.hash.slice(1)).get("t");
+  if (t) {
+    const b64 = t.replace(/-/g, "+").replace(/_/g, "/");
+    const j = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64), c => c.charCodeAt(0))));
+    cuenta = j.u; agenteDir = j.a; dias = Number(j.d) || 30;
+  }
+} catch (e) { log("Link inválido: " + e.message, "err"); }
+
+const dir = /^0x[0-9a-fA-F]{40}$/;
+const valido = cuenta && agenteDir && dir.test(cuenta) && dir.test(agenteDir) && dias >= 1 && dias <= 90;
+if (valido) {
+  document.getElementById("msg").textContent =
+    `Cuenta:   ${cuenta}\nAgente:   ${agenteDir}\nNombre:   bot\nVence en: ${dias} días\nPermisos: perps sí, spot no, retiros NO\nBuilder:  VantaDEX ${BUILDER}\nRed:      Aster Mainnet, firma en cadena ${CADENA}`;
+  document.getElementById("btn").disabled = false;
+} else {
+  log("El link no es una autorización de agente válida. No firmes nada.", "err");
+}
+
+function campos(nonce, vence) {
+  return [["AgentName", "bot", "string"], ["AgentAddress", agenteDir, "string"], ["IpWhitelist", "", "string"],
+    ["Expired", String(vence), "uint256"], ["CanSpotTrade", false, "bool"], ["CanPerpTrade", true, "bool"],
+    ["CanWithdraw", false, "bool"], ["Builder", BUILDER, "string"], ["MaxFeeRate", "0.001", "string"],
+    ["BuilderName", "VantaDEX", "string"], ["AsterChain", "Mainnet", "string"], ["User", cuenta.toLowerCase(), "string"],
+    ["Nonce", String(nonce), "uint256"]];
+}
+
+document.getElementById("btn").onclick = async () => {
+  const btn = document.getElementById("btn"); btn.disabled = true;
+  try {
+    const eth = window.ethereum || window.trustwallet || window.okxwallet;
+    if (!eth) throw new Error("No hay wallet en este navegador. Abre esta página desde el navegador de tu app de wallet.");
+    const [direccion] = await eth.request({ method: "eth_requestAccounts" });
+    log("Wallet: " + direccion);
+    if (direccion.toLowerCase() !== cuenta.toLowerCase())
+      throw new Error("Esta wallet no es la de la cuenta (" + cuenta + "). Cambia de wallet en la app.");
+    if (parseInt(await eth.request({ method: "eth_chainId" }), 16) !== CADENA) {
+      log("Cambiando a la red " + CADENA + "…");
+      await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x" + CADENA.toString(16) }] });
+    }
+    const hora = (await (await fetch(API + "/fapi/v3/time")).json()).serverTime;
+    // +8 s: deja margen para confirmar en la wallet (Aster acepta el nonce hasta ~10 s de su hora).
+    const nonce = BigInt(hora + 8000) * 1000n, vence = hora + dias * 86400000;
+    const c = campos(nonce, vence);
+    const datos = {
+      types: { EIP712Domain: [{ name: "name", type: "string" }, { name: "version", type: "string" },
+                              { name: "chainId", type: "uint256" }, { name: "verifyingContract", type: "address" }],
+               ApproveAgent: c.map(([n, , t]) => ({ name: n, type: t })) },
+      primaryType: "ApproveAgent",
+      domain: { name: "AsterSignTransaction", version: "1", chainId: CADENA, verifyingContract: "0x0000000000000000000000000000000000000000" },
+      message: Object.fromEntries(c.map(([n, v]) => [n, v])),
+    };
+    const firma = await firmar(eth, "eth_signTypedData_v4", [direccion, JSON.stringify(datos)]);
+    log("Firmado. Enviando a Aster…", "ok");
+    const cuerpo = c.map(([n, v]) => encodeURIComponent(n[0].toLowerCase() + n.slice(1)) + "=" + encodeURIComponent(String(v))).join("&")
+      + "&signatureChainId=" + CADENA + "&signature=" + firma;
+    const r = await fetch(API + "/fapi/v3/approveAgent", { method: "POST", body: cuerpo,
+      headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+    const texto = await r.text();
+    log(`Aster respondió ${r.status}: ${texto.slice(0, 300)}`, r.ok && !/"code":-/.test(texto) ? "ok" : "err");
+    document.getElementById("sig").textContent = r.ok && !/"code":-/.test(texto)
+      ? "Agente autorizado. Vuelve al chat y avisa a Claude."
+      : `No se autorizó. Copia esto al chat:\n${r.status} ${texto.slice(0, 300)}`;
+    document.getElementById("res").hidden = false;
+    if (!(r.ok && !/"code":-/.test(texto))) btn.disabled = false;
+  } catch (e) {
+    log("Error: " + (e.message || e), "err");
+    btn.disabled = false;
+  }
+};
+
+document.getElementById("copiar").onclick = async (e) => {
+  try { await navigator.clipboard.writeText(document.getElementById("sig").textContent); e.target.textContent = "Copiado"; }
+  catch { e.target.textContent = "Mantén presionado el texto para copiar"; }
+};
+</script>
+</body>
+</html>
